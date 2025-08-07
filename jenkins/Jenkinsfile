@@ -1,0 +1,336 @@
+pipeline {
+    agent any
+    
+    parameters {
+        string(name: 'ENVIRONMENT_NAME', defaultValue: '', description: 'Name of the environment to deploy')
+        choice(name: 'ENVIRONMENT_TYPE', choices: ['development', 'staging', 'testing', 'demo'], description: 'Type of environment')
+        string(name: 'BRANCH', defaultValue: 'main', description: 'Git branch to deploy')
+        choice(name: 'PROVIDER', choices: ['docker', 'aws'], description: 'Infrastructure provider')
+        string(name: 'AUTO_DESTROY_HOURS', defaultValue: '24', description: 'Hours before auto-destruction')
+        booleanParam(name: 'INCLUDE_DATABASE', defaultValue: false, description: 'Include database in deployment')
+    }
+    
+    environment {
+        TF_VERSION = '1.5.0'
+        NODE_VERSION = '18'
+        AWS_DEFAULT_REGION = 'us-east-1'
+        DOCKER_BUILDKIT = '1'
+    }
+    
+    stages {
+        stage('Validate Parameters') {
+            steps {
+                script {
+                    if (!params.ENVIRONMENT_NAME) {
+                        error('ENVIRONMENT_NAME parameter is required')
+                    }
+                    
+                    // Sanitize environment name
+                    env.CLEAN_ENV_NAME = params.ENVIRONMENT_NAME.toLowerCase().replaceAll(/[^a-z0-9-]/, '-')
+                    echo "Deploying environment: ${env.CLEAN_ENV_NAME}"
+                }
+            }
+        }
+        
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.BUILD_NUMBER_SHORT = env.BUILD_NUMBER.padLeft(4, '0')
+                    env.GIT_COMMIT_SHORT = env.GIT_COMMIT.take(7)
+                }
+            }
+        }
+        
+        stage('Setup Tools') {
+            parallel {
+                stage('Setup Node.js') {
+                    steps {
+                        script {
+                            def nodeHome = tool name: 'NodeJS', type: 'nodejs'
+                            env.PATH = "${nodeHome}/bin:${env.PATH}"
+                        }
+                        sh 'node --version'
+                        sh 'npm --version'
+                    }
+                }
+                
+                stage('Setup Terraform') {
+                    steps {
+                        script {
+                            sh '''
+                                if ! command -v terraform &> /dev/null; then
+                                    wget -O terraform.zip https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip
+                                    unzip terraform.zip
+                                    sudo mv terraform /usr/local/bin/
+                                    rm terraform.zip
+                                fi
+                            '''
+                        }
+                        sh 'terraform --version'
+                    }
+                }
+                
+                stage('Setup Docker') {
+                    when {
+                        expression { params.PROVIDER == 'docker' }
+                    }
+                    steps {
+                        sh 'docker --version'
+                        sh 'docker-compose --version'
+                    }
+                }
+            }
+        }
+        
+        stage('Install Dependencies') {
+            steps {
+                sh 'npm ci'
+                dir('frontend') {
+                    sh 'npm ci'
+                }
+            }
+        }
+        
+        stage('Test & Build') {
+            parallel {
+                stage('Backend Tests') {
+                    steps {
+                        sh 'npm test'
+                    }
+                    post {
+                        always {
+                            publishTestResults testResultsPattern: 'test-results.xml'
+                        }
+                    }
+                }
+                
+                stage('Frontend Build') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm run build'
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'frontend/build/**/*', fingerprint: true
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Prepare Infrastructure') {
+            steps {
+                script {
+                    // Create environment-specific directory
+                    sh "mkdir -p terraform/environments/${env.CLEAN_ENV_NAME}"
+                    
+                    // Copy modules
+                    sh "cp -r terraform/modules terraform/environments/${env.CLEAN_ENV_NAME}/"
+                    
+                    // Generate main.tf
+                    writeFile file: "terraform/environments/${env.CLEAN_ENV_NAME}/main.tf", text: """
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+    docker = {
+      source  = "kreuzwerker/docker"
+      version = "~> 3.0"
+    }
+  }
+  
+  backend "local" {
+    path = "terraform.tfstate"
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+
+provider "docker" {}
+
+module "environment" {
+  source = "./modules/${params.PROVIDER}"
+  
+  environment_name     = var.environment_name
+  environment_type     = var.environment_type
+  branch              = var.branch
+  repository          = var.repository
+  aws_region          = var.aws_region
+  instance_type       = var.instance_type
+  docker_image        = var.docker_image
+  app_port           = var.app_port
+  db_port            = var.db_port
+  include_database   = var.include_database
+  auto_destroy_hours = var.auto_destroy_hours
+  team               = var.team
+  creator            = var.creator
+  tags               = var.tags
+}
+
+output "environment_url" {
+  value = module.environment.environment_url
+}
+
+output "database_url" {
+  value = module.environment.database_url
+  sensitive = true
+}
+"""
+                    
+                    // Generate terraform.tfvars
+                    writeFile file: "terraform/environments/${env.CLEAN_ENV_NAME}/terraform.tfvars", text: """
+environment_name = "${env.CLEAN_ENV_NAME}"
+environment_type = "${params.ENVIRONMENT_TYPE}"
+branch = "${params.BRANCH}"
+repository = "${env.GIT_URL}"
+aws_region = "${env.AWS_DEFAULT_REGION}"
+instance_type = "t3.micro"
+docker_image = "node:18-alpine"
+app_port = 3000
+db_port = 5432
+include_database = ${params.INCLUDE_DATABASE}
+auto_destroy_hours = ${params.AUTO_DESTROY_HOURS}
+team = "${env.JOB_NAME}"
+creator = "${env.BUILD_USER_ID ?: 'jenkins'}"
+tags = {
+  "JenkinsJob" = "${env.JOB_NAME}"
+  "BuildNumber" = "${env.BUILD_NUMBER}"
+  "GitCommit" = "${env.GIT_COMMIT_SHORT}"
+  "Environment" = "${env.CLEAN_ENV_NAME}"
+}
+"""
+                }
+            }
+        }
+        
+        stage('Deploy Infrastructure') {
+            steps {
+                dir("terraform/environments/${env.CLEAN_ENV_NAME}") {
+                    script {
+                        try {
+                            sh 'terraform init'
+                            sh 'terraform plan -out=tfplan'
+                            sh 'terraform apply -auto-approve tfplan'
+                            
+                            // Get outputs
+                            env.ENVIRONMENT_URL = sh(
+                                script: 'terraform output -raw environment_url || echo ""',
+                                returnStdout: true
+                            ).trim()
+                            
+                            echo "Environment deployed successfully!"
+                            echo "Environment URL: ${env.ENVIRONMENT_URL}"
+                            
+                        } catch (Exception e) {
+                            echo "Deployment failed: ${e.getMessage()}"
+                            currentBuild.result = 'FAILURE'
+                            throw e
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Health Check') {
+            when {
+                expression { env.ENVIRONMENT_URL }
+            }
+            steps {
+                script {
+                    retry(5) {
+                        sleep 30
+                        sh """
+                            curl -f ${env.ENVIRONMENT_URL}/health || exit 1
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Update Environment Registry') {
+            steps {
+                script {
+                    // Call the API to update environment status
+                    def payload = [
+                        name: env.CLEAN_ENV_NAME,
+                        status: 'active',
+                        url: env.ENVIRONMENT_URL,
+                        deployedAt: new Date().format("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                        buildNumber: env.BUILD_NUMBER,
+                        gitCommit: env.GIT_COMMIT_SHORT
+                    ]
+                    
+                    try {
+                        def response = httpRequest(
+                            httpMode: 'POST',
+                            url: "${env.API_BASE_URL}/api/environments/${env.CLEAN_ENV_NAME}/status",
+                            contentType: 'APPLICATION_JSON',
+                            requestBody: groovy.json.JsonOutput.toJson(payload),
+                            authentication: 'api-token'
+                        )
+                        echo "Environment status updated successfully"
+                    } catch (Exception e) {
+                        echo "Failed to update environment status: ${e.getMessage()}"
+                        // Don't fail the build for this
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                def message = """
+🚀 **Environment Deployed Successfully**
+
+**Environment:** `${env.CLEAN_ENV_NAME}`
+**Type:** `${params.ENVIRONMENT_TYPE}`
+**Branch:** `${params.BRANCH}`
+**Provider:** `${params.PROVIDER}`
+**URL:** ${env.ENVIRONMENT_URL ?: 'Pending...'}
+**Build:** #${env.BUILD_NUMBER}
+**Commit:** `${env.GIT_COMMIT_SHORT}`
+
+Auto-destroy scheduled in ${params.AUTO_DESTROY_HOURS} hours.
+"""
+                
+                // Send notification (Slack, email, etc.)
+                echo message
+                
+                // Archive important files
+                archiveArtifacts artifacts: "terraform/environments/${env.CLEAN_ENV_NAME}/**/*", fingerprint: true
+            }
+        }
+        
+        failure {
+            script {
+                def message = """
+❌ **Environment Deployment Failed**
+
+**Environment:** `${env.CLEAN_ENV_NAME}`
+**Build:** #${env.BUILD_NUMBER}
+**Error:** Check build logs for details
+"""
+                
+                echo message
+                
+                // Cleanup on failure
+                dir("terraform/environments/${env.CLEAN_ENV_NAME}") {
+                    sh 'terraform destroy -auto-approve || true'
+                }
+            }
+        }
+        
+        always {
+            // Clean up workspace if needed
+            cleanWs(patterns: [[pattern: 'terraform/environments/*/terraform.tfstate*', type: 'EXCLUDE']])
+        }
+    }
+}

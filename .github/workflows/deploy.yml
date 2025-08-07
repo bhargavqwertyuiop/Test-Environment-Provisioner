@@ -1,0 +1,287 @@
+name: Deploy Test Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment name'
+        required: true
+        type: string
+      branch:
+        description: 'Branch to deploy'
+        required: true
+        type: string
+        default: 'main'
+      provider:
+        description: 'Infrastructure provider'
+        required: true
+        type: choice
+        options:
+          - aws
+          - docker
+        default: 'docker'
+      auto_destroy_hours:
+        description: 'Auto-destroy after hours'
+        required: false
+        type: number
+        default: 24
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+env:
+  TF_VERSION: '1.5.0'
+  NODE_VERSION: '18'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
+    
+    outputs:
+      environment_url: ${{ steps.outputs.outputs.environment_url }}
+      environment_id: ${{ steps.outputs.outputs.environment_id }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch || github.ref }}
+      
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: |
+          npm ci
+          cd frontend && npm ci
+      
+      - name: Build application
+        run: |
+          npm run build
+      
+      - name: Run tests
+        run: |
+          npm test -- --coverage --watchAll=false
+      
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      
+      - name: Configure AWS credentials
+        if: ${{ github.event.inputs.provider == 'aws' || (!github.event.inputs.provider && 'aws' == 'aws') }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      
+      - name: Generate environment name
+        id: env_name
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ENV_NAME="${{ github.event.inputs.environment }}"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            ENV_NAME="pr-${{ github.event.number }}-$(echo ${{ github.head_ref }} | sed 's/[^a-zA-Z0-9-]/-/g' | tr '[:upper:]' '[:lower:]')"
+          else
+            ENV_NAME="$(echo ${{ github.ref_name }} | sed 's/[^a-zA-Z0-9-]/-/g' | tr '[:upper:]' '[:lower:]')-$(echo ${{ github.sha }} | cut -c1-7)"
+          fi
+          echo "name=${ENV_NAME}" >> $GITHUB_OUTPUT
+          echo "Environment name: ${ENV_NAME}"
+      
+      - name: Set up Docker (for Docker provider)
+        if: ${{ github.event.inputs.provider == 'docker' || (!github.event.inputs.provider && 'docker' == 'docker') }}
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Create environment directory
+        run: |
+          mkdir -p terraform/environments/${{ steps.env_name.outputs.name }}
+          cp -r terraform/modules terraform/environments/${{ steps.env_name.outputs.name }}/
+      
+      - name: Generate Terraform configuration
+        run: |
+          cat > terraform/environments/${{ steps.env_name.outputs.name }}/main.tf << 'EOF'
+          terraform {
+            required_providers {
+              aws = {
+                source  = "hashicorp/aws"
+                version = "~> 5.0"
+              }
+              docker = {
+                source  = "kreuzwerker/docker"
+                version = "~> 3.0"
+              }
+            }
+            
+            backend "local" {
+              path = "terraform.tfstate"
+            }
+          }
+          
+          provider "aws" {
+            region = var.aws_region
+          }
+          
+          provider "docker" {}
+          
+          module "environment" {
+            source = "./modules/${{ github.event.inputs.provider || 'docker' }}"
+            
+            environment_name     = var.environment_name
+            environment_type     = var.environment_type
+            branch              = var.branch
+            repository          = var.repository
+            aws_region          = var.aws_region
+            instance_type       = var.instance_type
+            docker_image        = var.docker_image
+            app_port           = var.app_port
+            db_port            = var.db_port
+            include_database   = var.include_database
+            auto_destroy_hours = var.auto_destroy_hours
+            team               = var.team
+            creator            = var.creator
+            tags               = var.tags
+          }
+          
+          output "environment_url" {
+            value = module.environment.environment_url
+          }
+          
+          output "database_url" {
+            value = module.environment.database_url
+            sensitive = true
+          }
+          EOF
+      
+      - name: Generate Terraform variables
+        run: |
+          cat > terraform/environments/${{ steps.env_name.outputs.name }}/terraform.tfvars << EOF
+          environment_name = "${{ steps.env_name.outputs.name }}"
+          environment_type = "${{ github.event.inputs.environment_type || 'testing' }}"
+          branch = "${{ github.event.inputs.branch || github.ref_name }}"
+          repository = "${{ github.repository }}"
+          aws_region = "${{ vars.AWS_REGION || 'us-east-1' }}"
+          instance_type = "${{ vars.AWS_INSTANCE_TYPE || 't3.micro' }}"
+          docker_image = "${{ vars.DOCKER_IMAGE || 'node:18-alpine' }}"
+          app_port = ${{ vars.APP_PORT || 3000 }}
+          db_port = ${{ vars.DB_PORT || 5432 }}
+          include_database = ${{ vars.INCLUDE_DATABASE || false }}
+          auto_destroy_hours = ${{ github.event.inputs.auto_destroy_hours || 24 }}
+          team = "${{ vars.TEAM || github.repository_owner }}"
+          creator = "${{ github.actor }}"
+          tags = {
+            "GitHubRepo" = "${{ github.repository }}"
+            "GitHubSHA" = "${{ github.sha }}"
+            "GitHubRef" = "${{ github.ref }}"
+            "Environment" = "${{ steps.env_name.outputs.name }}"
+          }
+          EOF
+      
+      - name: Terraform Init
+        working-directory: terraform/environments/${{ steps.env_name.outputs.name }}
+        run: terraform init
+      
+      - name: Terraform Plan
+        working-directory: terraform/environments/${{ steps.env_name.outputs.name }}
+        run: terraform plan -out=tfplan
+      
+      - name: Terraform Apply
+        working-directory: terraform/environments/${{ steps.env_name.outputs.name }}
+        run: terraform apply -auto-approve tfplan
+      
+      - name: Get outputs
+        id: outputs
+        working-directory: terraform/environments/${{ steps.env_name.outputs.name }}
+        run: |
+          ENVIRONMENT_URL=$(terraform output -raw environment_url || echo "")
+          echo "environment_url=${ENVIRONMENT_URL}" >> $GITHUB_OUTPUT
+          echo "environment_id=${{ steps.env_name.outputs.name }}" >> $GITHUB_OUTPUT
+      
+      - name: Update environment status
+        if: always()
+        run: |
+          # Here you would call your API to update the environment status
+          echo "Environment ${{ steps.env_name.outputs.name }} deployed to ${{ steps.outputs.outputs.environment_url }}"
+      
+      - name: Comment on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const envUrl = '${{ steps.outputs.outputs.environment_url }}';
+            const envId = '${{ steps.outputs.outputs.environment_id }}';
+            
+            const comment = `## 🚀 Test Environment Deployed
+            
+            **Environment:** \`${envId}\`
+            **URL:** ${envUrl ? `[${envUrl}](${envUrl})` : 'Pending...'}
+            **Branch:** \`${{ github.head_ref }}\`
+            **Commit:** \`${{ github.sha.substring(0, 7) }}\`
+            
+            This environment will be automatically destroyed in ${{ github.event.inputs.auto_destroy_hours || 24 }} hours.`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+  cleanup:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      
+      - name: Generate environment name
+        id: env_name
+        run: |
+          ENV_NAME="pr-${{ github.event.number }}-$(echo ${{ github.head_ref }} | sed 's/[^a-zA-Z0-9-]/-/g' | tr '[:upper:]' '[:lower:]')"
+          echo "name=${ENV_NAME}" >> $GITHUB_OUTPUT
+      
+      - name: Destroy environment
+        working-directory: terraform/environments/${{ steps.env_name.outputs.name }}
+        if: hashFiles('terraform/environments/${{ steps.env_name.outputs.name }}/terraform.tfstate') != ''
+        run: |
+          terraform init
+          terraform destroy -auto-approve
+      
+      - name: Clean up workspace
+        run: |
+          rm -rf terraform/environments/${{ steps.env_name.outputs.name }}
+      
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comment = `## 🧹 Test Environment Cleaned Up
+            
+            The test environment for this PR has been destroyed.`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
